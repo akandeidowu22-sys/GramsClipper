@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GramsClipper — Offline AI Clip Trimmer</title>
+  <link rel="manifest" href="./manifest.json" />
+  <meta name="theme-color" content="#8b5cf6" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, sans-serif; }
+    body { background: #0f1117; color: #f1f5f9; padding: 16px; max-width: 600px; margin: auto; }
+    h1 { font-size: 1.25rem; margin-bottom: 4px; color: #38bdf8; }
+    p.sub { font-size: 0.85rem; color: #94a3b8; margin-bottom: 14px; }
+    .card { background: #1e293b; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+    input[type="file"] { width: 100%; margin-bottom: 10px; color: #cbd5e1; }
+    video { width: 100%; border-radius: 8px; background: #000; max-height: 280px; }
+    .row { display: flex; gap: 10px; margin-top: 10px; align-items: center; }
+    .row label { font-size: 0.82rem; color: #cbd5e1; flex: 1; }
+    .row input[type="number"] {
+      width: 100%; padding: 8px; margin-top: 4px; border-radius: 6px;
+      border: 1px solid #334155; background: #0f172a; color: #fff;
+    }
+    button {
+      width: 100%; padding: 11px; border: none; border-radius: 8px;
+      font-weight: 600; font-size: 0.92rem; cursor: pointer; margin-top: 10px;
+    }
+    .btn-ai { background: #8b5cf6; color: #fff; }
+    .btn-prev { background: #334155; color: #fff; }
+    .btn-export { background: #10b981; color: #fff; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    #status { font-size: 0.82rem; color: #38bdf8; margin-top: 8px; min-height: 18px; }
+    .highlight-item {
+      display: flex; justify-content: space-between; align-items: center;
+      background: #0f172a; padding: 10px; border-radius: 8px; margin-top: 8px;
+      border-left: 3px solid #8b5cf6;
+    }
+    .highlight-item span { font-size: 0.85rem; }
+    .highlight-item button { width: auto; padding: 6px 12px; margin: 0; font-size: 0.8rem; background: #38bdf8; color: #0f172a; }
+    progress { width: 100%; margin-top: 8px; height: 8px; }
+  </style>
+</head>
+<body>
+  <h1>GramsClipper</h1>
+  <p class="sub">100% offline • No uploads • Auto-scans audio &amp; motion highlights</p>
+
+  <div class="card">
+    <input type="file" id="fileInput" accept="video/*,audio/*" />
+    <video id="video" controls playsinline></video>
+    <div id="status">Pick a video or audio file from your phone to start.</div>
+    <progress id="progress" value="0" max="100" hidden></progress>
+  </div>
+
+  <div class="card">
+    <strong>Trim Controls (seconds)</strong>
+    <div class="row">
+      <label>Start (s)<input type="number" id="startInput" value="0" min="0" step="0.1" /></label>
+      <label>End (s)<input type="number" id="endInput" value="10" min="0" step="0.1" /></label>
+    </div>
+    <button class="btn-ai" id="scanBtn" disabled>✨ AI Scan Highlights (Audio + Motion)</button>
+    <button class="btn-prev" id="previewBtn" disabled>▶ Preview Selected Clip</button>
+    <button class="btn-export" id="exportBtn" disabled>⬇ Export Trimmed Clip (.webm)</button>
+  </div>
+
+  <div class="card" id="highlightsCard" hidden>
+    <strong>Detected Highlights</strong>
+    <div id="highlightsList"></div>
+  </div>
+
+  <canvas id="scanCanvas" width="64" height="36" hidden></canvas>
+
+  <script>
+    const fileInput = document.getElementById('fileInput');
+    const video = document.getElementById('video');
+    const startInput = document.getElementById('startInput');
+    const endInput = document.getElementById('endInput');
+    const scanBtn = document.getElementById('scanBtn');
+    const previewBtn = document.getElementById('previewBtn');
+    const exportBtn = document.getElementById('exportBtn');
+    const statusEl = document.getElementById('status');
+    const progressEl = document.getElementById('progress');
+    const highlightsCard = document.getElementById('highlightsCard');
+    const highlightsList = document.getElementById('highlightsList');
+    const scanCanvas = document.getElementById('scanCanvas');
+    const ctx = scanCanvas.getContext('2d', { willReadFrequently: true });
+
+    let currentFile = null;
+    let isAudioOnly = false;
+    let previewStopTimer = null;
+
+    fileInput.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      currentFile = file;
+      isAudioOnly = file.type.startsWith('audio/');
+      video.src = URL.createObjectURL(file);
+      highlightsCard.hidden = true;
+      highlightsList.innerHTML = '';
+      statusEl.textContent = `Loaded: ${file.name}`;
+    });
+
+    video.addEventListener('loadedmetadata', () => {
+      const dur = video.duration || 0;
+      startInput.value = 0;
+      endInput.value = Math.min(15, dur).toFixed(1);
+      endInput.max = dur.toFixed(1);
+      startInput.max = dur.toFixed(1);
+      scanBtn.disabled = false;
+      previewBtn.disabled = false;
+      exportBtn.disabled = false;
+      statusEl.textContent = `Ready (${dur.toFixed(1)}s). Tap "AI Scan Highlights" or set trim times.`;
+    });
+
+    const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+
+    previewBtn.addEventListener('click', () => {
+      const start = Math.max(0, parseFloat(startInput.value) || 0);
+      const end = Math.min(video.duration, parseFloat(endInput.value) || video.duration);
+      if (end <= start) return;
+      clearInterval(previewStopTimer);
+      video.currentTime = start;
+      video.play();
+      statusEl.textContent = `Previewing ${fmt(start)} – ${fmt(end)}`;
+      previewStopTimer = setInterval(() => {
+        if (video.currentTime >= end || video.paused) {
+          video.pause();
+          clearInterval(previewStopTimer);
+        }
+      }, 100);
+    });
+
+    scanBtn.addEventListener('click', async () => {
+      if (!currentFile || !video.duration) return;
+      scanBtn.disabled = true;
+      progressEl.hidden = false;
+      progressEl.value = 0;
+      highlightsList.innerHTML = '';
+      highlightsCard.hidden = true;
+      statusEl.textContent = 'Scanning audio peaks & motion intensity...';
+
+      const duration = Math.floor(video.duration);
+      const scores = new Array(duration).fill(0);
+
+      // 1. Audio loudness spike scoring (Web Audio API)
+      try {
+        const arrayBuf = await currentFile.arrayBuffer();
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const audioBuf = await audioCtx.decodeAudioData(arrayBuf);
+        const channel = audioBuf.getChannelData(0);
+        const samplesPerSec = audioBuf.sampleRate;
+        for (let s = 0; s < duration; s++) {
+          let sum = 0;
+          const startIdx = s * samplesPerSec;
+          const step = Math.max(1, Math.floor(samplesPerSec / 500));
+          let count = 0;
+          for (let i = startIdx; i < startIdx + samplesPerSec && i < channel.length; i += step) {
+            sum += Math.abs(channel[i]);
+            count++;
+          }
+          scores[s] += (count ? (sum / count) * 100 : 0);
+        }
+        await audioCtx.close();
+      } catch (err) {
+        console.log('Audio scan skipped:', err);
+      }
+
+      // 2. Visual motion / scene-change scoring (Canvas frame diff)
+      if (!isAudioOnly) {
+        let prevData = null;
+        const stepSec = Math.max(1, Math.floor(duration / 60));
+        for (let s = 0; s < duration; s += stepSec) {
+          await seekTo(s);
+          ctx.drawImage(video, 0, 0, scanCanvas.width, scanCanvas.height);
+          const data = ctx.getImageData(0, 0, scanCanvas.width, scanCanvas.height).data;
+          if (prevData) {
+            let diff = 0;
+            for (let i = 0; i < data.length; i += 16) {
+              diff += Math.abs(data[i] - prevData[i]);
+            }
+            const motionScore = diff / (data.length / 16);
+            scores[s] += motionScore * 1.5;
+          }
+          prevData = new Uint8ClampedArray(data);
+          progressEl.value = Math.round(((s + 1) / duration) * 100);
+        }
+      }
+
+      // 3. Pick top non-overlapping highlight windows (up to 4 clips, ~10s each)
+      const ranked = scores.map((score, sec) => ({ sec, score }))
+        .sort((a, b) => b.score - a.score);
+
+      const picks = [];
+      for (const item of ranked) {
+        if (picks.length >= 4) break;
+        const tooClose = picks.some(p => Math.abs(p.sec - item.sec) < 10);
+        if (!tooClose && item.score > 0) picks.push(item);
+      }
+      picks.sort((a, b) => a.sec - b.sec);
+
+      progressEl.hidden = true;
+      scanBtn.disabled = false;
+
+      if (!picks.length) {
+        statusEl.textContent = 'No strong peaks found — try trimming manually.';
+        return;
+      }
+
+      highlightsCard.hidden = false;
+      picks.forEach((p, idx) => {
+        const s = Math.max(0, p.sec - 2);
+        const e = Math.min(video.duration, s + 10);
+        const row = document.createElement('div');
+        row.className = 'highlight-item';
+        row.innerHTML = `<span>#${idx + 1} • ${fmt(s)} – ${fmt(e)} (Score: ${Math.round(p.score)})</span>`;
+        const btn = document.createElement('button');
+        btn.textContent = 'Use';
+        btn.onclick = () => {
+          startInput.value = s.toFixed(1);
+          endInput.value = e.toFixed(1);
+          video.currentTime = s;
+          statusEl.textContent = `Highlight #${idx + 1} loaded (${fmt(s)} – ${fmt(e)}). Tap Preview or Export.`;
+        };
+        row.appendChild(btn);
+        highlightsList.appendChild(row);
+      });
+      statusEl.textContent = `Found ${picks.length} highlight moments! Tap "Use" on any clip.`;
+    });
+
+    function seekTo(sec) {
+      return new Promise((resolve) => {
+        const onSeeked = () => { video.removeEventListener('seeked', onSeeked); resolve(); };
+        video.addEventListener('seeked', onSeeked);
+        video.currentTime = sec;
+      });
+    }
+
+    exportBtn.addEventListener('click', () => {
+      const start = Math.max(0, parseFloat(startInput.value) || 0);
+      const end = Math.min(video.duration, parseFloat(endInput.value) || video.duration);
+      const clipLen = end - start;
+      if (clipLen <= 0.5) {
+        statusEl.textContent = 'Please select at least 0.5 seconds.';
+        return;
+      }
+      if (!video.captureStream) {
+        statusEl.textContent = 'Your browser does not support captureStream export.';
+        return;
+      }
+
+      exportBtn.disabled = true;
+      scanBtn.disabled = true;
+      previewBtn.disabled = true;
+      progressEl.hidden = false;
+      progressEl.value = 0;
+
+      const stream = video.captureStream();
+      const chunks = [];
+      const recorder = new MediaRecorder(stream, {
+        mimeType: MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
+          ? 'video/webm;codecs=vp8,opus'
+          : 'video/webm'
+      });
+
+      recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+      recorder.onstop = () => {
+        const blob = new Blob(chunks, { type: 'video/webm' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `gramsclipper-${Math.floor(start)}s-${Math.floor(end)}s.webm`;
+        a.click();
+        statusEl.textContent = 'Clip exported and downloaded!';
+        progressEl.hidden = true;
+        exportBtn.disabled = false;
+        scanBtn.disabled = false;
+        previewBtn.disabled = false;
+      };
+
+      video.currentTime = start;
+      video.onseeked = () => {
+        video.onseeked = null;
+        recorder.start();
+        video.play();
+        statusEl.textContent = `Exporting ${clipLen.toFixed(1)}s clip in real time...`;
+        const timer = setInterval(() => {
+          const pct = Math.min(100, ((video.currentTime - start) / clipLen) * 100);
+          progressEl.value = pct;
+          if (video.currentTime >= end || video.paused) {
+            clearInterval(timer);
+            video.pause();
+            recorder.stop();
+          }
+        }, 120);
+      };
+    });
+  </script>
+</body>
+  </html>
+  
